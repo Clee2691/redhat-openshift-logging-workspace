@@ -4,16 +4,18 @@ description: >
   Use when the user asks to close, ship, or release a RHOL z-stream release in Jira after its
   ART shipment MR merges — e.g. "close 6.5.4", "release Logging 6.5.4". Takes a shipment MR
   URL or bare version number (finds the MR by title), extracts the prod errata URL from the
-  shipment image YAML, and updates the Logging X.Y.Z Jira release: description, release date,
-  released status, and offers to close the release tracking issue. Optionally creates the
-  next z-stream version (start date = release date + 1 day) and bumps the operator versions
-  (CLO, loki-operator) on their release-X.Y branches via rhol-version-incrementer.
+  shipment image YAML, closes the release's no-rn/no-errata issues and the release tracking
+  issue, then updates the Logging X.Y.Z Jira release: description, release date, released
+  status. Optionally creates the next z-stream version (start date = release date + 1 day)
+  and bumps the operator versions (CLO, loki-operator) on their release-X.Y branches via
+  rhol-version-incrementer.
 ---
 
 # RHOL Release Close
 
-Close out a RHOL z-stream release in Jira once its ART shipment MR has merged: put the errata
-URL on the release, set the release date, and mark the version released.
+Close out a RHOL z-stream release in Jira once its ART shipment MR has merged: close every
+issue in the release, put the errata URL on the release, set the release date, and mark the
+version released.
 
 ## Role
 
@@ -64,19 +66,69 @@ The Jira version name is `Logging <version>`. Look it up with `getJiraProjectVer
 If the version does not exist, stop — do not create it (`rhol-release-plan` owns creation).
 If it is already `released: true`, report that and ask the user before overwriting.
 
-### Step 3 — Summarize and confirm
+### Step 3 — Gather the release's open issues
+
+Marking the release released depends on every issue in the version being closed, so collect
+what needs closing before writing anything:
+
+- **`no-rn` / `no-errata` issues** — find them with `searchJiraIssuesUsingJql`:
+
+  ```
+  project = LOG AND fixVersion = "Logging <version>" AND resolution = Unresolved AND (labels = "no-rn" OR labels = "no-errata")
+  ```
+
+  Either label qualifies — `no-rn` alone, `no-errata` alone, or both. These issues carry no
+  release-note or errata content of their own, so release close transitions them straight to
+  Closed.
+- **Release tracking issue** — the LOG issue with summary `OpenShift Logging z-stream:
+  <version>` (from `rhol-release-plan`). If its key is not already known, ask the user for
+  it — or search `project = LOG AND summary ~ "OpenShift Logging z-stream: <version>"` with
+  `searchJiraIssuesUsingJql`. Never guess an issue key.
+- **Anything else still unresolved** — run
+  `project = LOG AND fixVersion = "Logging <version>" AND resolution = Unresolved` and note
+  any issues that carry neither label and are not the tracking issue (Step 7 gates on them).
+
+If the labeled-issues search returns nothing, say so — the closure sweep in Step 5 is simply
+skipped.
+
+### Step 4 — Summarize and confirm
 
 Present a summary and get the user's confirmation (AskUserQuestion) before writing: the
 release version name and versionId; the errata URL that will become the description; the
-release date; that the version will be marked released.
+release date; the `no-rn`/`no-errata` issues and the tracking issue that will be closed
+first; any other unresolved issues found and how they gate the release (Step 7); and that
+the version will be marked released only after all its issues are closed.
 
 The established description convention is the **bare errata URL** — no label, no extra prose
 (see released versions like `Logging 6.5.3` or `Logging 6.5.2` for examples).
 
-### Step 4 — Update the release
+### Step 5 — Close the `no-rn` / `no-errata` issues
 
-Apply all three changes in one `manageJiraProjectVersion` call (executeDestructive),
-action `update`:
+For each issue found in Step 3, transition it **straight to Closed** — no intermediate
+status. Find the transition whose `to.name` is `Closed` via `listJiraIssueTransitions`
+(executeRead) and apply it with `transitionJiraIssue`. Report each issue's final status.
+
+The sweep is scoped to this release's fixVersion and the two labels only — never close
+issues from other versions, and never close unlabeled issues here (unlabeled issues close
+through their own release-notes/errata flow).
+
+### Step 6 — Close the release tracking issue
+
+Transition the release tracking issue to **Closed** the same way — it is one of the
+release's issues and must be closed before the version is marked released. Find the
+transition whose `to.name` is `Closed` via `listJiraIssueTransitions` (executeRead), apply
+it with `transitionJiraIssue`, and report the final status.
+
+### Step 7 — Update and release the version
+
+Only when every issue in the version is closed. Re-run
+`project = LOG AND fixVersion = "Logging <version>" AND resolution = Unresolved` — if
+anything is still open (unlabeled issues that were not closed through their normal flow),
+list them and ask the user how to handle them; do not mark the version released with open
+issues on your own judgment.
+
+Once nothing is unresolved, apply all three changes in one `manageJiraProjectVersion` call
+(executeDestructive), action `update`:
 
 ```json
 {
@@ -93,13 +145,14 @@ action `update`:
 release date land in the same call. Only pass `moveUnfixedIssuesTo` if the user explicitly
 asks to sweep unresolved issues into a later version — never decide that yourself.
 
-### Step 5 — Report
+### Step 8 — Report
 
-Report what was written: version name, errata URL, release date, released status. Mention
-anything skipped or failed (unmerged MR, missing version, already released) rather than
-silently omitting it.
+Report what was written: the issues closed (keys and final statuses), version name, errata
+URL, release date, released status. Mention anything skipped or failed (unmerged MR, missing
+version, already released, empty closure sweep, unresolved issues the user chose to leave
+open) rather than silently omitting it.
 
-### Step 6 — Offer to create the next z-stream release
+### Step 9 — Offer to create the next z-stream release
 
 Offer to create the next z-stream release version in the LOG project, e.g. closing `6.5.4` →
 create `Logging 6.5.5`. Do not create it unasked — ask first (AskUserQuestion), then:
@@ -117,7 +170,7 @@ query `Logging <new version>`); if it does, report and skip. Create with
 `name: "Logging <X.Y.(Z+1)>"`, `startDate: "<release date + 1 day>"` (same cloudId). Then
 report the new version name, versionId, and start date.
 
-### Step 7 — Offer to bump the operator versions for the new release
+### Step 10 — Offer to bump the operator versions for the new release
 
 After creating the next z-stream release (or when the user asks to "bump the versions" for
 it), offer to bump the **operators only** — cluster-logging-operator and loki-operator —
@@ -149,16 +202,6 @@ Notes:
   repo-path; create PRs with `--base release-X.Y`. Dry-run first, show the user the diff, and
   get confirmation before any commit/push/PR.
 
-### Step 8 — Offer to close the release tracking issue (always last)
-
-Only after everything else is done, offer to close the LOG **release tracking issue**
-(summary `OpenShift Logging z-stream: <version>`, from `rhol-release-plan`). If its key is
-not already known, ask the user for it — or search `project = LOG AND summary ~ "OpenShift
-Logging z-stream: <version>"` with `searchJiraIssuesUsingJql`. Never guess an issue key.
-With confirmation, transition it to **Closed**: find the transition whose `to.name` is
-`Closed` via `listJiraIssueTransitions` (executeRead), apply it with `transitionJiraIssue`,
-and report the final status.
-
 ## Common Mistakes
 
 - Reading the advisory URL from `stage` instead of `prod`, or from an `.fbc.` file instead of
@@ -167,6 +210,14 @@ and report the final status.
   `transitionJiraIssue` do not apply to it
 - Marking the version released before the MR has merged without warning the user and getting
   confirmation; or overwriting an already-released version without asking
+- Marking the version released while unresolved issues remain in it — close the
+  `no-rn`/`no-errata` issues and the tracking issue first; if other unresolved issues
+  remain, list them and ask
+- Transitioning sweep issues through an intermediate status instead of straight to Closed,
+  or closing unlabeled issues or issues from other versions — the sweep is scoped to
+  `fixVersion = "Logging <X.Y.Z>"` and the two labels only
+- Closing the tracking issue after marking the version released — it is one of the
+  release's issues and closes first
 - Writing to Jira without showing the user the summary first
 - Creating the next z-stream version unasked, or giving it a release date
 - Bumping LFME or eventrouter as part of release close — only the two operators (on their
